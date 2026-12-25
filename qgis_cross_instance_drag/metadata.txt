@@ -8,7 +8,7 @@ description=Keeps layer IDs and copies memory-layer features when dragging layer
 description[hu]=Megőrzi a layer ID-kat és átmásolja a memóriarétegek adatait, ha két futó QGIS-példány között húzol át rétegeket.
 about=When a layer is dragged from the Layers panel of one QGIS process to another, QGIS assigns a new layer ID and memory (temporary scratch) layers arrive empty. This plugin intercepts such drops: the original layer ID is kept unless it already exists in the target project (then only that layer gets a new ID and references are rewritten), and memory-layer features, including unsaved edits, are copied through a temporary GeoPackage snapshot. Groups, styles and layer settings are transferred as well. Works when dropping on the Layers panel or on the map canvas. Install and enable it in BOTH QGIS instances. The user interface is English or Hungarian, following the QGIS language.
 about[hu]=Ha egy réteget az egyik QGIS-folyamat Rétegek paneljéből egy másikba húzol, a QGIS új layer ID-t ad neki, a memória- (ideiglenes) rétegek pedig üresen érkeznek. A plugin elfogja ezeket az áthúzásokat: az eredeti layer ID megmarad, hacsak nem létezik már a célprojektben (ekkor csak az ütköző réteg kap új ID-t, a hivatkozások átíródnak), a memóriarétegek objektumai – a nem mentett szerkesztésekkel együtt – pedig egy ideiglenes GeoPackage-pillanatképen keresztül átmásolódnak. A csoportok, stílusok és rétegbeállítások is átkerülnek. Működik a Rétegek panelre és a térképvászonra történő ejtéskor is. MINDKÉT QGIS-példányban telepítsd és engedélyezd. A felület angol vagy magyar, a QGIS nyelvétől függően.
-version=0.2.0
+version=0.2.1
 author=Community prototype
 email=
 homepage=https://github.com/danzig666/qgis_cross_instance_drag_plugin
@@ -20,7 +20,14 @@ tags=layer,drag and drop,memory layer,scratch layer,layer id,layer tree,instance
 experimental=True
 deprecated=False
 hasProcessingProvider=False
-changelog=0.2.0
+changelog=0.2.1
+    - Fix: virtual layers dragged together with the layers they read arrived as unavailable layers
+    - Fix: with a changed layer ID, virtual layers read the existing layer instead of the dragged one
+    - Fix: memory layers with a "geom" field, or field names differing only in case, lost their features
+    - Fix: one memory layer that cannot be copied stopped the whole drop
+    - Fix: memory layers with a geometry of another type than the layer's failed to drop
+    - Fix: joined fields became real fields, missing geometries became empty ones
+    0.2.0
     - Fix: layer ID collisions were never rewritten (QDom has no "*" wildcard), so a colliding drop always failed
     - Fix: drop position inside the Layers panel (dropIndicatorPosition() is not callable from Python)
     - Fix: the restored layer-tree nodes no longer rely on abandonChildren(), which is not exposed to Python

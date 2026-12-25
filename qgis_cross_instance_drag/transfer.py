@@ -12,14 +12,19 @@ replaced, and every exact reference to them in the XML is rewritten too.
 import hashlib
 import json
 import os
+import re
 import tempfile
 import time
 import uuid
 from pathlib import Path
 
+from qgis.PyQt.QtCore import QUrl
 from qgis.PyQt.QtXml import QDomDocument
 from qgis.core import (
+    Qgis,
     QgsFeature,
+    QgsField,
+    QgsFields,
     QgsLayerDefinition,
     QgsLayerTreeGroup,
     QgsMapLayer,
@@ -40,12 +45,19 @@ CLEANUP_AGE = 3 * SNAPSHOT_TTL  # delete leftover files after half an hour
 SNAPSHOT_LAYER = "features"
 # Dedicated FID column, so a user field called "fid" is copied as plain data.
 SNAPSHOT_FID = "__xdrag_fid"
+# The same for a user field called "geom".
+SNAPSHOT_GEOMETRY = "__xdrag_geom"
 MAX_BATCH = 1000
 
 try:
     WRITER_NO_ERROR = QgsVectorFileWriter.WriterError.NoError
 except AttributeError:  # older sip enums
     WRITER_NO_ERROR = QgsVectorFileWriter.NoError
+
+try:
+    CALCULATED_ORIGINS = (Qgis.FieldOrigin.Join, Qgis.FieldOrigin.Expression)
+except AttributeError:  # before QGIS 3.38
+    CALCULATED_ORIGINS = (QgsFields.OriginJoin, QgsFields.OriginExpression)
 
 
 def is_memory_layer(layer):
@@ -88,11 +100,38 @@ def _remove(path):
 def stage_memory_layers(layers, transform_context):
     """Snapshot each distinct memory layer of `layers`. Returns the count."""
     seen = set()
+    error = None
     for layer in layers:
         if is_memory_layer(layer) and layer.id() not in seen:
             seen.add(layer.id())
-            stage_memory_layer(layer, transform_context)
+            try:
+                stage_memory_layer(layer, transform_context)
+            except Exception as exc:  # the other layers can still be copied
+                error = error or exc
+    if error is not None:
+        raise error
     return len(seen)
+
+
+def _snapshot_fields(layer):
+    """(indexes, names in the snapshot) of the fields stored in `layer`.
+
+    Joined and virtual fields come with the layer definition. SQLite column
+    names are case-insensitive, so clashing names get a suffix."""
+    fields = layer.fields()
+    indexes = [i for i in range(fields.count()) if fields.fieldOrigin(i) not in CALCULATED_ORIGINS]
+    taken = {fields.at(i).name().lower() for i in indexes}
+    used = set()
+    names = []
+    for i in indexes:
+        original = name = fields.at(i).name()
+        number = 1
+        while name.lower() in used or (name != original and name.lower() in taken):
+            number += 1
+            name = "{}_{}".format(original, number)
+        used.add(name.lower())
+        names.append(name)
+    return indexes, names
 
 
 def stage_memory_layer(layer, transform_context):
@@ -110,11 +149,14 @@ def stage_memory_layer(layer, transform_context):
                 _remove(old_gpkg)
         except (OSError, ValueError):
             pass
+        # Must not outlive its data file if the export below fails.
+        _remove(meta_path)
 
     # featureCount() includes the edit buffer of a layer in editing mode, just
     # like the writer below does.
     count = layer.featureCount()
     gpkg_path = None
+    renamed = {}
     if count > 0:
         # Unique file name: never overwrite a database the other QGIS process
         # might still have open.
@@ -123,7 +165,15 @@ def stage_memory_layer(layer, transform_context):
         opts.driverName = "GPKG"
         opts.layerName = SNAPSHOT_LAYER
         opts.fileEncoding = "UTF-8"
-        opts.layerOptions = ["FID=" + SNAPSHOT_FID, "SPATIAL_INDEX=NO"]
+        opts.layerOptions = ["FID=" + SNAPSHOT_FID, "GEOMETRY_NAME=" + SNAPSHOT_GEOMETRY, "SPATIAL_INDEX=NO"]
+        opts.attributes, names = _snapshot_fields(layer)
+        if not opts.attributes:
+            opts.skipAttributeCreation = True
+        elif hasattr(opts, "attributesExportNames"):  # QGIS 3.30+
+            opts.attributesExportNames = names
+            for index, name in zip(opts.attributes, names):
+                if layer.fields().at(index).name() != name:
+                    renamed[name] = layer.fields().at(index).name()
         try:
             result = QgsVectorFileWriter.writeAsVectorFormatV3(
                 layer, str(gpkg_path), transform_context, opts
@@ -141,6 +191,7 @@ def stage_memory_layer(layer, transform_context):
         "created": time.time(),
         "count": count,
         "gpkg": str(gpkg_path) if gpkg_path else None,
+        "renamed": renamed,
     }
     temp_meta = directory / (uuid.uuid4().hex + ".tmp")
     try:
@@ -225,6 +276,7 @@ def import_layer_definition(xml, origin_pid, project, target_group, index=-1):
 
     order = []
     originals = {}  # original ID -> (provider, name)
+    virtual = {}  # original ID -> <maplayer> element of virtual layers
     maplayers = doc.elementsByTagName("maplayer")
     for i in range(maplayers.count()):
         el = maplayers.item(i).toElement()
@@ -235,6 +287,8 @@ def import_layer_definition(xml, origin_pid, project, target_group, index=-1):
             el.firstChildElement("provider").text(),
             el.firstChildElement("layername").text(),
         )
+        if originals[original_id][0] == "virtual":
+            virtual[original_id] = el
         order.append(original_id)
     if not order:
         raise TransferError("err_no_layers")
@@ -266,6 +320,8 @@ def import_layer_definition(xml, origin_pid, project, target_group, index=-1):
     # Tree IDs, joins, relations, dependencies, editor widgets... all exact
     # references to a colliding ID are rewritten together.
     _rewrite_xml_ids(doc, mapping)
+    for el in virtual.values():
+        _rewrite_virtual_source(el, mapping)
 
     context = QgsReadWriteContext()
     context.setTransformContext(project.transformContext())
@@ -284,6 +340,11 @@ def import_layer_definition(xml, origin_pid, project, target_group, index=-1):
                 raise TransferError("err_not_memory", id=original_id)
             result.features += fill_memory_layer(layer, snapshots[original_id])
 
+    # Virtual layers can only be loaded once the layers they read are in the
+    # project.
+    waiting = {mapping.get(i, i): el for i, el in virtual.items() if not by_id[mapping.get(i, i)].isValid()}
+    layers = [layer for layer in layers if layer.id() not in waiting]
+
     registered = []
     try:
         for layer in layers:
@@ -291,6 +352,10 @@ def import_layer_definition(xml, origin_pid, project, target_group, index=-1):
                 raise TransferError("err_id_collision", id=layer.id())
             project.addMapLayer(layer, False)
             registered.append(layer.id())
+        for layer in _load_virtual_layers(waiting, by_id, project, context):
+            project.addMapLayer(layer, False)
+            registered.append(layer.id())
+            layers.append(layer)
         for layer in layers:
             layer.resolveReferences(project)
 
@@ -340,11 +405,64 @@ def _rewrite_xml_ids(doc, substitutions):
             child = child.nextSibling()
 
 
+def _rewrite_virtual_source(element, substitutions):
+    """The source of a virtual layer has the IDs inside its query and URL."""
+    node = element.firstChildElement("datasource").firstChild()
+    if node.isNull():
+        return
+    ids = {}
+    for old, new in substitutions.items():
+        ids[old] = ids[bytes(QUrl.toPercentEncoding(old)).decode("ascii")] = new
+    if not ids:
+        return
+    # A whole word, or one that follows a percent-encoded character.
+    pattern = r"(?:(?<![0-9A-Za-z_])|(?<=%[0-9A-Fa-f]{2}))(?:{})(?![0-9A-Za-z_])".replace(
+        "{}", "|".join(re.escape(i) for i in sorted(ids, key=len, reverse=True))
+    )
+    node.setNodeValue(re.sub(pattern, lambda match: ids[match.group()], node.nodeValue()))
+
+
+def _load_virtual_layers(waiting, by_id, project, context):
+    """Yield the virtual layers of `waiting` (ID -> XML element), each after
+    the ones it reads. Those that cannot be loaded come last, as they are."""
+    waiting = dict(waiting)
+    progress = True
+    while waiting and progress:
+        progress = False
+        for layer_id, element in list(waiting.items()):
+            layer = QgsVectorLayer()
+            if layer.readLayerXml(element, context) and layer.isValid():
+                del waiting[layer_id]
+                progress = True
+                yield layer
+    for layer_id in waiting:
+        yield by_id[layer_id]
+
+
 def _convert(field, value):
     try:
         return field.convertCompatible(value)
     except (ValueError, TypeError):
         return value
+
+
+def _add_one_by_one(dp, features):
+    """Edits can leave a geometry of another type than the layer's. The provider
+    takes it as a change, but refuses it in a new feature."""
+    geometries = {}
+    for feature in features:
+        geometry = None
+        ok, added = dp.addFeatures([feature])
+        if not ok and feature.hasGeometry():
+            geometry = feature.geometry()
+            feature.clearGeometry()
+            ok, added = dp.addFeatures([feature])
+        if not ok:
+            raise TransferError("err_add_features")
+        if geometry is not None:
+            geometries[added[0].id()] = geometry
+    if geometries:
+        dp.changeGeometryValues(geometries)
 
 
 def fill_memory_layer(destination, snapshot):
@@ -362,19 +480,24 @@ def fill_memory_layer(destination, snapshot):
 
     dp = destination.dataProvider()
     existing = {field.name() for field in destination.fields()}
-    missing = [
-        field for field in reader.fields()
-        if field.name() not in existing and field.name() != SNAPSHOT_FID
-    ]
+    renamed = snapshot.get("renamed") or {}
+    missing = []
+    src_names = {}  # field name -> name in the snapshot
+    for field in reader.fields():
+        name = renamed.get(field.name(), field.name())
+        src_names[name] = field.name()
+        if name not in existing and name != SNAPSHOT_FID:
+            field = QgsField(field)
+            field.setName(name)
+            missing.append(field)
     if missing:
         if not dp.addAttributes(missing):
             raise TransferError("err_fields")
         destination.updateFields()
 
     dst_fields = destination.fields()
-    src_names = {f.name() for f in reader.fields()}
     copy_plan = [
-        (index, dst_fields.at(index))
+        (index, dst_fields.at(index), src_names[dst_fields.at(index).name()])
         for index in range(dst_fields.count())
         if dst_fields.at(index).name() in src_names
     ]
@@ -385,16 +508,18 @@ def fill_memory_layer(destination, snapshot):
     def flush():
         ok = dp.addFeatures(batch)
         if not (ok[0] if isinstance(ok, tuple) else ok):
-            raise TransferError("err_add_features")
+            # The ones before the refused feature have been added.
+            _add_one_by_one(dp, batch[dp.featureCount() - written:])
         return len(batch)
 
     for source_feature in reader.getFeatures():
         new_feature = QgsFeature(dst_fields)
-        if source_feature.hasGeometry():
+        # Features without a geometry are exported with an empty one.
+        if source_feature.hasGeometry() and not source_feature.geometry().isEmpty():
             new_feature.setGeometry(source_feature.geometry())
         values = [None] * dst_fields.count()
-        for index, field in copy_plan:
-            values[index] = _convert(field, source_feature[field.name()])
+        for index, field, name in copy_plan:
+            values[index] = _convert(field, source_feature[name])
         new_feature.setAttributes(values)
         batch.append(new_feature)
         if len(batch) >= MAX_BATCH:

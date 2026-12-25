@@ -1,4 +1,4 @@
-# Cross-Instance Layer Drag – v0.2.0
+# Cross-Instance Layer Drag – v0.2.1
 
 *Magyarul: [README_HU.md](README_HU.md)*
 

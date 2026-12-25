@@ -1,4 +1,4 @@
-# Rétegáthúzás QGIS-példányok között (Cross-Instance Layer Drag) – v0.2.0
+# Rétegáthúzás QGIS-példányok között (Cross-Instance Layer Drag) – v0.2.1
 
 *English: [README.md](README.md)*
 
